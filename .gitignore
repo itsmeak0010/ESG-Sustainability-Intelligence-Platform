@@ -9,3 +9,6 @@ frontend/dist/
 .pytest_cache/
 .idea/
 .vscode/
+
+data/documents/*.pdf
+data/reports/*.pdf
