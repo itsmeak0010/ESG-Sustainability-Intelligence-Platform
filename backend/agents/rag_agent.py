@@ -1,38 +1,67 @@
+import os
 
+import numpy as np
 import pymupdf
-import chromadb
-import uuid
+from dotenv import load_dotenv
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-from sentence_transformers import SentenceTransformer
+load_dotenv()
+
+# Load Google embedding models only when needed
+_document_embedding_model = None
+_query_embedding_model = None
 
 
-# Load the embedding model only when needed
-_embedding_model = None
+def get_document_embedding_model():
+    """Create the Google model for PDF document embeddings."""
+    global _document_embedding_model
 
+    if _document_embedding_model is None:
+        if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GEMINI_API_KEY"):
+            raise ValueError("Google API key is missing. Configure GOOGLE_API_KEY.")
 
-def get_embedding_model():
-    global _embedding_model
-
-    if _embedding_model is None:
-        _embedding_model = SentenceTransformer(
-            "all-MiniLM-L6-v2"
+        _document_embedding_model = GoogleGenerativeAIEmbeddings(
+            model="gemini-embedding-001",
+            task_type="RETRIEVAL_DOCUMENT",
+            output_dimensionality=768,
         )
 
-    return _embedding_model
+    return _document_embedding_model
+
+
+def get_query_embedding_model():
+    """Create the Google model for question embeddings."""
+    global _query_embedding_model
+
+    if _query_embedding_model is None:
+        if not os.getenv("GOOGLE_API_KEY") and not os.getenv("GEMINI_API_KEY"):
+            raise ValueError("Google API key is missing. Configure GOOGLE_API_KEY.")
+
+        _query_embedding_model = GoogleGenerativeAIEmbeddings(
+            model="gemini-embedding-001",
+            task_type="RETRIEVAL_QUERY",
+            output_dimensionality=768,
+        )
+
+    return _query_embedding_model
 
 
 def extract_and_chunk_pdf(file_path, chunk_size=180, overlap=40):
     """
-    Extract text page by page and divide it into chunks.
-    Each chunk retains its original PDF page number.
+    Extract PDF text page by page and divide it into chunks.
+    Each chunk retains its original page number.
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be greater than zero.")
+
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must be between zero and chunk_size - 1.")
 
     document = pymupdf.open(file_path)
     chunks = []
 
     try:
         for page_number, page in enumerate(document, start=1):
-
             text = page.get_text("text").strip()
 
             if not text:
@@ -42,9 +71,7 @@ def extract_and_chunk_pdf(file_path, chunk_size=180, overlap=40):
             start = 0
 
             while start < len(words):
-
                 end = min(start + chunk_size, len(words))
-
                 chunk_text = " ".join(words[start:end])
 
                 if chunk_text.strip():
@@ -66,85 +93,90 @@ def extract_and_chunk_pdf(file_path, chunk_size=180, overlap=40):
 
 def retrieve_evidence(file_path, question, top_k=5):
     """
-    Search PDF chunks using semantic similarity.
-    Return the most relevant evidence and page numbers.
-    """
+    Retrieve relevant PDF chunks using Google AI embeddings
+    and cosine similarity.
 
+    The output structure remains compatible with the existing
+    ESG orchestrator.
+    """
     if not question or not question.strip():
-        raise ValueError("Please provide a question.")
+        raise ValueError("Please provide an ESG question.")
+
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
 
     # Extract PDF content
     chunks = extract_and_chunk_pdf(file_path)
 
     if not chunks:
-        raise ValueError(
-            "No extractable text found in this PDF."
-        )
-
-    # Load embedding model
-    model = get_embedding_model()
+        raise ValueError("No extractable text found in this PDF.")
 
     documents = [chunk["text"] for chunk in chunks]
 
-    # Generate embeddings
-    embeddings = model.encode(
-        documents,
-        convert_to_numpy=True
-    ).tolist()
+    # Get document and question embedding models
+    document_model = get_document_embedding_model()
+    query_model = get_query_embedding_model()
 
-    # Create temporary ChromaDB collection
-    client = chromadb.Client()
+    # Generate document embeddings in batches
+    document_embeddings = []
 
-    collection = client.create_collection(
-        name=f"esg_{uuid.uuid4().hex[:20]}",
-        metadata={"hnsw:space": "cosine"}
+    for start in range(0, len(documents), 100):
+        batch = documents[start:start + 100]
+        batch_embeddings = document_model.embed_documents(batch)
+        document_embeddings.extend(batch_embeddings)
+
+    # Generate question embedding
+    question_embedding = query_model.embed_query(question.strip())
+
+    # Convert embeddings to NumPy arrays
+    document_matrix = np.asarray(
+        document_embeddings,
+        dtype=np.float32
     )
 
-    try:
-        # Store document chunks and embeddings
-        collection.add(
-            ids=[
-                str(i) for i in range(len(chunks))
-            ],
-            documents=documents,
-            embeddings=embeddings,
-            metadatas=[
-                {"page_number": chunk["page_number"]}
-                for chunk in chunks
-            ]
-        )
+    query_vector = np.asarray(
+        question_embedding,
+        dtype=np.float32
+    )
 
-        # Convert user question into an embedding
-        question_embedding = model.encode(
-            [question],
-            convert_to_numpy=True
-        ).tolist()
+    # Calculate cosine similarity
+    document_norms = np.linalg.norm(
+        document_matrix,
+        axis=1,
+        keepdims=True
+    )
 
-        # Search for relevant chunks
-        results = collection.query(
-            query_embeddings=question_embedding,
-            n_results=min(top_k, len(chunks))
-        )
+    query_norm = np.linalg.norm(query_vector)
 
-        evidence = []
+    document_matrix = document_matrix / np.maximum(
+        document_norms, 1e-12
+    )
 
-        for i, text in enumerate(results["documents"][0]):
+    query_vector = query_vector / max(float(query_norm), 1e-12)
 
-            evidence.append({
-                "rank": i + 1,
-                "page_number": results["metadatas"][0][i][
-                    "page_number"
-                ],
-                "text": text,
-                "distance": results["distances"][0][i]
-            })
+    similarities = document_matrix @ query_vector
 
-        return {
-            "question": question,
-            "total_chunks": len(chunks),
-            "retrieved_count": len(evidence),
-            "evidence": evidence
-        }
+    # Convert similarity into cosine distance
+    distances = 1.0 - similarities
 
-    finally:
-        client.delete_collection(collection.name)
+    # Select the most relevant chunks
+    best_indices = np.argsort(distances)[:min(top_k, len(chunks))]
+
+    evidence = []
+
+    for rank, index in enumerate(best_indices, start=1):
+        index = int(index)
+
+        evidence.append({
+            "rank": rank,
+            "page_number": chunks[index]["page_number"],
+            "text": chunks[index]["text"],
+            "distance": float(distances[index])
+        })
+
+    return {
+        "question": question,
+        "total_chunks": len(chunks),
+        "retrieved_count": len(evidence),
+        "evidence": evidence
+    }

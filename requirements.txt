@@ -4,8 +4,6 @@ streamlit
 langgraph
 langchain
 langchain-google-genai
-chromadb
-sentence-transformers
 pymupdf
 python-docx
 openpyxl
@@ -18,3 +16,4 @@ beautifulsoup4
 plotly
 reportlab
 ddgs
+numpy
